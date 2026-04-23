@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=no">
+<title>Ember Drift — Interactive Particle Field</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;background:#0a0502;overflow:hidden;font-family:'SF Mono','Fira Code','Cascadia Code',monospace;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas#main{display:block;width:100vw;height:100vh}
+
+#hud{position:fixed;bottom:12px;left:12px;pointer-events:none;z-index:10}
+#controls{pointer-events:auto;width:320px;max-width:calc(100vw - 24px);display:flex;flex-direction:column;gap:8px;background:rgba(6,3,1,0.92);padding:14px;border-radius:10px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,200,150,0.12);box-shadow:0 8px 32px rgba(0,0,0,0.6)}
+.label{font-size:11px;letter-spacing:1.5px;color:rgba(255,200,150,0.65);text-transform:uppercase;min-width:72px;font-weight:600;text-shadow:0 1px 2px rgba(0,0,0,0.8)}
+.label-val{color:rgba(255,220,170,0.9);font-size:12px;min-width:64px;text-align:right;font-weight:600;text-shadow:0 1px 2px rgba(0,0,0,0.8)}
+.slider-row{display:flex;align-items:center;gap:10px;height:44px}
+input[type=range]{-webkit-appearance:none;appearance:none;flex:1;height:44px;background:transparent;cursor:pointer}
+input[type=range]::-webkit-slider-runnable-track{height:3px;background:rgba(255,200,150,0.2);border-radius:2px}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:28px;height:28px;border-radius:50%;background:rgba(255,160,80,0.95);margin-top:-12.5px;box-shadow:0 0 12px rgba(255,100,30,0.6);border:2px solid rgba(255,240,200,0.3)}
+input[type=range]:active::-webkit-slider-thumb{transform:scale(0.95);box-shadow:0 0 18px rgba(255,120,40,0.8)}
+input[type=range]::-moz-range-track{height:3px;background:rgba(255,200,150,0.2);border-radius:2px;border:none}
+input[type=range]::-moz-range-thumb{width:28px;height:28px;border-radius:50%;background:rgba(255,160,80,0.95);border:2px solid rgba(255,240,200,0.3);box-shadow:0 0 12px rgba(255,100,30,0.6)}
+#hint{position:fixed;top:14px;left:50%;transform:translateX(-50%);font-size:12px;letter-spacing:2px;color:rgba(255,220,180,0.55);text-transform:uppercase;z-index:10;pointer-events:none;white-space:nowrap;text-shadow:0 1px 4px rgba(0,0,0,0.9);font-weight:600}
+@media(max-width:600px){#hud{bottom:8px;left:8px}#controls{width:280px;max-width:calc(100vw - 16px);gap:6px;padding:12px}#hint{font-size:11px}}
+@media(prefers-reduced-motion:reduce){canvas{animation:none!important}}
+</style>
+</head>
+<body>
+<canvas id="main"></canvas>
+<div id="hint">Drag to blow wind • Tap to spark</div>
+<div id="hud">
+  <div id="controls">
+    <div class="slider-row">
+      <span class="label">count</span>
+      <input type="range" id="countSlider" min="100" max="3000" value="900" step="50" aria-label="Particle count">
+      <span class="label-val" id="countVal">900</span>
+    </div>
+    <div class="slider-row">
+      <span class="label">turbulence</span>
+      <input type="range" id="turbSlider" min="0" max="1000" value="350" step="10" aria-label="Turbulence">
+      <span class="label-val" id="turbVal">0.35</span>
+    </div>
+    <div class="slider-row">
+      <span class="label">rise</span>
+      <input type="range" id="riseSlider" min="0" max="1000" value="500" step="10" aria-label="Rise speed">
+      <span class="label-val" id="riseVal">0.50</span>
+    </div>
+    <div class="slider-row">
+      <span class="label">glow</span>
+      <input type="range" id="glowSlider" min="0" max="1000" value="600" step="10" aria-label="Glow intensity">
+      <span class="label-val" id="glowVal">0.60</span>
+    </div>
+  </div>
+</div>
+
+<script>
+(function(){
+  'use strict';
+  const canvas=document.getElementById('main');
+  const ctx=canvas.getContext('2d');
+  let W,H;
+
+  function resize(){
+    const dpr=Math.min(window.devicePixelRatio||1,2);
+    W=window.innerWidth;
+    H=window.innerHeight;
+    canvas.width=W*dpr;
+    canvas.height=H*dpr;
+    canvas.style.width=W+'px';
+    canvas.style.height=H+'px';
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  resize();
+  window.addEventListener('resize',resize);
+
+  // Simplex-ish noise
+  const perm=new Uint8Array(512);
+  const grad3=[[1,1],[-1,1],[1,-1],[-1,-1],[1,0],[-1,0],[0,1],[0,-1]];
+  (function initNoise(){
+    const p=new Uint8Array(256);
+    for(let i=0;i<256;i++)p[i]=i;
+    for(let i=255;i>0;i--){
+      const j=Math.floor(Math.random()*(i+1));
+      [p[i],p[j]]=[p[j],p[i]];
+    }
+    for(let i=0;i<512;i++)perm[i]=p[i&255];
+  })();
+
+  function noise2D(x,y){
+    const n=Math.floor(x),m=Math.floor(y);
+    const fx=x-n,fy=y-m;
+    const u=fx*fx*(3-2*fx),v=fy*fy*(3-2*fy);
+    const A=perm[n&255]+m,AA=perm[A&255],AB=perm[(A+1)&255];
+    const B=perm[(n+1)&255]+m,BA=perm[B&255],BB=perm[(B+1)&255];
+    const gAA=grad3[AA&7],gAB=grad3[AB&7],gBA=grad3[BA&7],gBB=grad3[BB&7];
+    const n00=gAA[0]*fx+gAA[1]*fy;
+    const n01=gAB[0]*fx+gAB[1]*(fy-1);
+    const n10=gBA[0]*(fx-1)+gBA[1]*fy;
+    const n11=gBB[0]*(fx-1)+gBB[1]*(fy-1);
+    const nx0=n00+u*(n10-n00),nx1=n01+u*(n11-n01);
+    return nx0+v*(nx1-nx0);
+  }
+
+  // Palette
+  const PALETTE=[
+    {r:255,g:100,b:30},
+    {r:255,g:140,b:40},
+    {r:255,g:180,b:60},
+    {r:255,g:200,b:100},
+    {r:255,g:220,b:140},
+    {r:255,g:80,b:20},
+    {r:200,g:60,b:10}
+  ];
+
+  // State
+  let count=900;
+  let turbulence=0.35;
+  let riseSpeed=0.5;
+  let glowIntensity=0.6;
+  let time=0;
+  const particles=[];
+  let mouseX=-1000,mouseY=-1000;
+  let mouseDown=false;
+  const wind={x:0,y:0};
+  const bursts=[];
+
+  class Particle{
+    constructor(reset=false){
+      this.reset(reset);
+    }
+    reset(full=false){
+      this.x=full?Math.random()*W:Math.random()*W;
+      this.y=full?H+Math.random()*50:H+Math.random()*20;
+      this.vx=(Math.random()-0.5)*0.3;
+      this.vy=-(0.3+Math.random()*0.5);
+      this.life=1;
+      this.decay=0.001+Math.random()*0.003;
+      this.size=0.5+Math.random()*2.5;
+      const c=PALETTE[Math.floor(Math.random()*PALETTE.length)];
+      this.r=c.r;this.g=c.g;this.b=c.b;
+      this.phase=Math.random()*Math.PI*2;
+      this.noiseScale=0.003+Math.random()*0.004;
+    }
+    update(){
+      const n1=noise2D(this.x*this.noiseScale+time*0.0003,this.y*this.noiseScale);
+      const n2=noise2D(this.x*this.noiseScale+100,this.y*this.noiseScale+time*0.0002);
+      this.vx+=n1*turbulence*0.08;
+      this.vy+=n2*turbulence*0.03-riseSpeed*0.015;
+
+      // Wind from mouse/touch
+      if(mouseDown){
+        const dx=this.x-mouseX;
+        const dy=this.y-mouseY;
+        const d=Math.sqrt(dx*dx+dy*dy);
+        if(d<200&&d>1){
+          const f=400/(d*d);
+          this.vx+=(dx/d)*f*80;
+          this.vy+=(dy/d)*f*80;
+        }
+      }
+
+      // Apply velocity
+      this.x+=this.vx;
+      this.y+=this.vy;
+
+      // Damping
+      this.vx*=0.98;
+      this.vy*=0.99;
+
+      // Life
+      this.life-=this.decay;
+      if(this.life<=0||this.y<-20){
+        this.reset();
+      }
+    }
+    draw(){
+      const a=this.life*glowIntensity;
+      const s=this.size*(0.6+this.life*0.4);
+      ctx.beginPath();
+      ctx.arc(this.x,this.y,s,0,Math.PI*2);
+      ctx.fillStyle=`rgba(${this.r},${this.g},${this.b},${a})`;
+      ctx.fill();
+    }
+  }
+
+  // Bursts from taps
+  class Burst{
+    constructor(x,y){
+      this.x=x;this.y=y;
+      this.life=1;
+      this.decay=0.015;
+      this.particles=[];
+      const n=20+Math.floor(Math.random()*20);
+      for(let i=0;i<n;i++){
+        const angle=Math.random()*Math.PI*2;
+        const speed=0.5+Math.random()*3;
+        const c=PALETTE[Math.floor(Math.random()*PALETTE.length)];
+        this.particles.push({
+          x:0,y:0,
+          vx:Math.cos(angle)*speed,
+          vy:Math.sin(angle)*speed,
+          r:c.r,g:c.g,b:c.b,
+          size:0.5+Math.random()*2,
+          life:1,
+          decay:0.01+Math.random()*0.02
+        });
+      }
+    }
+    update(){
+      this.life-=this.decay;
+      for(const p of this.particles){
+        p.x+=p.vx;
+        p.y+=p.vy;
+        p.vx*=0.96;
+        p.vy*=0.96;
+        p.life-=p.decay;
+      }
+    }
+    draw(){
+      for(const p of this.particles){
+        if(p.life<=0)continue;
+        const a=p.life*glowIntensity;
+        ctx.beginPath();
+        ctx.arc(this.x+p.x,this.y+p.y,p.size*p.life,0,Math.PI*2);
+        ctx.fillStyle=`rgba(${p.r},${p.g},${p.b},${a})`;
+        ctx.fill();
+      }
+    }
+  }
+
+  function resizeParticles(){
+    while(particles.length<count)particles.push(new Particle(true));
+    while(particles.length>count)particles.pop();
+  }
+  resizeParticles();
+
+  // Controls
+  const countSlider=document.getElementById('countSlider');
+  const countVal=document.getElementById('countVal');
+  const turbSlider=document.getElementById('turbSlider');
+  const turbVal=document.getElementById('turbVal');
+  const riseSlider=document.getElementById('riseSlider');
+  const riseVal=document.getElementById('riseVal');
+  const glowSlider=document.getElementById('glowSlider');
+  const glowVal=document.getElementById('glowVal');
+
+  countSlider.addEventListener('input',()=>{
+    count=parseInt(countSlider.value);
+    countVal.textContent=count;
+    resizeParticles();
+  });
+  turbSlider.addEventListener('input',()=>{
+    turbulence=parseInt(turbSlider.value)/1000;
+    turbVal.textContent=turbulence.toFixed(2);
+  });
+  riseSlider.addEventListener('input',()=>{
+    riseSpeed=parseInt(riseSlider.value)/1000;
+    riseVal.textContent=riseSpeed.toFixed(2);
+  });
+  glowSlider.addEventListener('input',()=>{
+    glowIntensity=parseInt(glowSlider.value)/1000;
+    glowVal.textContent=glowIntensity.toFixed(2);
+  });
+
+  // Pointer events
+  function setPointer(x,y,down){
+    mouseX=x;mouseY=y;mouseDown=down;
+  }
+  canvas.addEventListener('mousedown',e=>setPointer(e.clientX,e.clientY,true));
+  canvas.addEventListener('mousemove',e=>{mouseX=e.clientX;mouseY=e.clientY;});
+  canvas.addEventListener('mouseup',()=>setPointer(mouseX,mouseY,false));
+  canvas.addEventListener('mouseleave',()=>setPointer(mouseX,mouseY,false));
+
+  canvas.addEventListener('touchstart',e=>{
+    const t=e.touches[0];
+    setPointer(t.clientX,t.clientY,true);
+    if(e.touches.length===1){
+      bursts.push(new Burst(t.clientX,t.clientY));
+    }
+  },{passive:true});
+  canvas.addEventListener('touchmove',e=>{
+    const t=e.touches[0];
+    mouseX=t.clientX;mouseY=t.clientY;
+  },{passive:true});
+  canvas.addEventListener('touchend',()=>setPointer(mouseX,mouseY,false));
+  canvas.addEventListener('touchcancel',()=>setPointer(mouseX,mouseY,false));
+
+  canvas.addEventListener('click',e=>{
+    bursts.push(new Burst(e.clientX,e.clientY));
+  });
+
+  // Main loop
+  function loop(){
+    requestAnimationFrame(loop);
+    time+=16;
+
+    // Fade trail
+    ctx.globalCompositeOperation='source-over';
+    ctx.fillStyle='rgba(10,5,2,0.2)';
+    ctx.fillRect(0,0,W,H);
+
+    ctx.globalCompositeOperation='screen';
+
+    for(const p of particles){
+      p.update();
+      p.draw();
+    }
+
+    for(let i=bursts.length-1;i>=0;i--){
+      const b=bursts[i];
+      b.update();
+      b.draw();
+      if(b.life<=0)bursts.splice(i,1);
+    }
+  }
+  loop();
+})();
+</script>
+</body>
+</html>
